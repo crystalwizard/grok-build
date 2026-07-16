@@ -118,6 +118,8 @@ impl SandboxEvent {
             "linux/landlock"
         } else if cfg!(target_os = "macos") {
             "macos/seatbelt"
+        } else if cfg!(windows) {
+            "windows/unavailable"
         } else {
             "unknown"
         };

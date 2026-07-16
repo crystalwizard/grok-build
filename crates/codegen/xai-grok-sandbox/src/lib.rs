@@ -192,13 +192,37 @@ impl SandboxManager {
             }
         }
     }
-    /// Stub when `enforce` feature is disabled — sandbox is not applied.
+    /// Stub when kernel sandbox cannot be applied (non-Unix and/or no `enforce`).
+    ///
+    /// On Windows this is the expected path today: Landlock/Seatbelt are not
+    /// available. We log at **error** level and record an apply-failed event so
+    /// operators and users are not misled into thinking OS isolation is active.
+    /// Permission rules / hooks remain the primary Windows control plane.
+    ///
+    /// Author: Grok household hardening 2026-07-16 (visibility fix for H1 #3867114).
     #[cfg(not(all(feature = "enforce", unix)))]
-    pub fn apply(&mut self, _workspace: &Path) -> anyhow::Result<()> {
-        tracing::info!(
-            profile = % self.profile,
+    pub fn apply(&mut self, workspace: &Path) -> anyhow::Result<()> {
+        let detail = if cfg!(windows) {
+            "OS sandbox is NOT implemented on Windows (no Seatbelt/Landlock). \
+             Continuing with permission rules and hooks only — not kernel FS isolation. \
+             See docs and HackerOne-style guidance: do not assume sandbox confinement on Windows."
+        } else if cfg!(feature = "enforce") {
+            "Sandbox enforcement unavailable on this non-Unix platform; continuing without kernel sandbox"
+        } else {
             "Sandbox enforcement unavailable (built without 'enforce' feature)"
+        };
+        tracing::error!(
+            profile = %self.profile,
+            workspace = %workspace.display(),
+            platform = std::env::consts::OS,
+            "{detail}"
         );
+        self.logger.log(SandboxEvent::apply_failed(
+            &self.profile.to_string(),
+            workspace,
+            &detail,
+        ));
+        // applied stays false; install() will still store logger state.
         Ok(())
     }
     /// Store globally for session-lifetime violation logging.

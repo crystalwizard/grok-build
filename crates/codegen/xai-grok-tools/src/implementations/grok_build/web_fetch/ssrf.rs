@@ -1,21 +1,41 @@
 //! SSRF (Server-Side Request Forgery) protection for `web_fetch`.
 //!
 //! Validates that resolved IP addresses are not in private, link-local, or
-//! cloud metadata ranges before allowing outbound HTTP requests.
+//! cloud metadata ranges before allowing outbound HTTP requests, and returns
+//! **pinned** allowed addresses so the HTTP client does not re-resolve DNS
+//! at connect time (DNS rebinding / resolve–connect TOCTOU).
 //!
 //! Reference: [IANA IPv4 Special-Purpose Address Registry](https://www.iana.org/assignments/iana-ipv4-special-registry/)
+//!
+//! Authors: xAI (original); Grok household hardening 2026-07-16 (pin allowed
+//! addrs; expand blocklist) — proposed upstream via issue + local patch.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use url::Url;
 
 use super::error::WebFetchError;
 
+/// Result of SSRF-safe resolution: host label plus optional DNS pins.
+///
+/// When `pinned_addrs` is `Some`, the HTTP client **must** connect only via
+/// those addresses (e.g. `ClientBuilder::resolve_to_addrs`) so a second DNS
+/// lookup cannot rebind to a blocked IP. When `None`, the URL host is already
+/// an IP literal that passed the blocklist (no DNS involved).
+#[derive(Debug, Clone)]
+pub(crate) struct SsrfSafeConnect {
+    /// Hostname (or IP string) from the URL, for `resolve_to_addrs` domain key.
+    pub host: String,
+    /// Allowed socket addresses after blocklist filter; `None` for IP-literal URLs.
+    pub pinned_addrs: Option<Vec<SocketAddr>>,
+}
+
 /// Returns `true` if an IP address is in a private, link-local, or cloud
 /// metadata range that should be blocked to prevent SSRF attacks.
 ///
 /// **Allowed:** loopback (`127.x` / `::1`) for local development.
-/// **Blocked:** RFC 1918, link-local, CGNAT/cloud metadata, unspecified.
+/// **Blocked:** RFC 1918, link-local, CGNAT/cloud metadata, unspecified,
+/// benchmark (`198.18/15`), multicast, and Class E reserved (`240/4`).
 pub(crate) fn is_blocked_ip(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -46,6 +66,14 @@ pub(crate) fn is_blocked_ip(ip: &IpAddr) -> bool {
             if octets[0] == 100 && (64..=127).contains(&octets[1]) {
                 return true;
             }
+            // RFC 2544 / benchmarking: 198.18.0.0/15.
+            if octets[0] == 198 && (18..=19).contains(&octets[1]) {
+                return true;
+            }
+            // Multicast 224.0.0.0/4 and Class E reserved 240.0.0.0/4.
+            if octets[0] >= 224 {
+                return true;
+            }
             // 0.0.0.0 — unspecified address.
             if v4.is_unspecified() {
                 return true;
@@ -74,55 +102,76 @@ pub(crate) fn is_blocked_ip(ip: &IpAddr) -> bool {
             if segments[0] & 0xfe00 == 0xfc00 {
                 return true;
             }
+            // Multicast ff00::/8.
+            if segments[0] & 0xff00 == 0xff00 {
+                return true;
+            }
             false
         }
     }
 }
 
-/// Resolve hostname via DNS and verify none of the resolved addresses are
-/// in blocked private/link-local ranges.
-pub(crate) async fn check_ssrf(url: &Url) -> Result<(), WebFetchError> {
+/// Resolve hostname (or validate IP literal), enforce the blocklist, and
+/// return pins so the HTTP stack does not re-resolve at connect time.
+///
+/// **Fail closed on mixed answers:** if *any* resolved address is blocked,
+/// the whole request is rejected (same as the original check). If all are
+/// allowed, those addresses are returned for DNS pinning.
+pub(crate) async fn resolve_ssrf_safe(url: &Url) -> Result<SsrfSafeConnect, WebFetchError> {
     let host = url
         .host_str()
         .ok_or_else(|| WebFetchError::SingleLabelHost {
             host: String::new(),
-        })?;
+        })?
+        .to_string();
 
-    // If the host is already a literal IP, check it directly.
+    // If the host is already a literal IP, check it directly — no DNS pin needed.
     if let Ok(ip) = host.parse::<IpAddr>() {
         if is_blocked_ip(&ip) {
             return Err(WebFetchError::SsrfBlocked {
-                host: host.to_string(),
+                host: host.clone(),
                 ip,
             });
         }
-        return Ok(());
+        return Ok(SsrfSafeConnect {
+            host,
+            pinned_addrs: None,
+        });
     }
 
-    // DNS resolution.
+    // DNS resolution (single lookup used for both policy and connect pins).
     let port = url.port_or_known_default().unwrap_or(443);
     let addr_str = format!("{host}:{port}");
-    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host(&addr_str)
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(&addr_str)
         .await
         .map_err(|e| WebFetchError::DnsResolution {
-            host: host.to_string(),
+            host: host.clone(),
             source: e,
         })?
         .collect();
 
     if addrs.is_empty() {
-        return Err(WebFetchError::DnsEmpty(host.to_string()));
+        return Err(WebFetchError::DnsEmpty(host));
     }
 
-    addrs
-        .iter()
-        .find(|addr| is_blocked_ip(&addr.ip()))
-        .map_or(Ok(()), |addr| {
-            Err(WebFetchError::SsrfBlocked {
-                host: host.to_string(),
-                ip: addr.ip(),
-            })
-        })
+    // Fail closed if any answer is blocked (dual-A public+private → reject).
+    if let Some(blocked) = addrs.iter().find(|addr| is_blocked_ip(&addr.ip())) {
+        return Err(WebFetchError::SsrfBlocked {
+            host,
+            ip: blocked.ip(),
+        });
+    }
+
+    Ok(SsrfSafeConnect {
+        host,
+        pinned_addrs: Some(addrs),
+    })
+}
+
+/// Backward-compatible check used by unit tests: resolve + validate only.
+#[cfg(test)]
+pub(crate) async fn check_ssrf(url: &Url) -> Result<(), WebFetchError> {
+    resolve_ssrf_safe(url).await.map(|_| ())
 }
 
 #[cfg(test)]
@@ -163,6 +212,14 @@ mod tests {
         assert!(is_blocked_ip(&"100.127.255.255".parse().unwrap()));
         assert!(!is_blocked_ip(&"100.63.0.1".parse().unwrap()));
         assert!(!is_blocked_ip(&"100.128.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn blocks_benchmark_and_multicast() {
+        assert!(is_blocked_ip(&"198.18.0.1".parse().unwrap()));
+        assert!(is_blocked_ip(&"198.19.255.255".parse().unwrap()));
+        assert!(is_blocked_ip(&"224.0.0.1".parse().unwrap()));
+        assert!(is_blocked_ip(&"240.0.0.1".parse().unwrap()));
     }
 
     #[test]
@@ -211,12 +268,12 @@ mod tests {
         assert!(!is_blocked_ip(&"::ffff:8.8.8.8".parse::<IpAddr>().unwrap()));
     }
 
-    // ── check_ssrf integration ──────────────────────────────────────────
+    // ── check_ssrf / resolve integration ────────────────────────────────
 
     #[tokio::test]
     async fn ssrf_blocks_ip_literal_private() {
         let url = Url::parse("https://10.0.0.1/secret").unwrap();
-        let result = check_ssrf(&url).await;
+        let result = resolve_ssrf_safe(&url).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("private"));
     }
@@ -224,7 +281,9 @@ mod tests {
     #[tokio::test]
     async fn ssrf_allows_ip_literal_public() {
         let url = Url::parse("https://1.1.1.1/").unwrap();
-        let result = check_ssrf(&url).await;
+        let result = resolve_ssrf_safe(&url).await;
         assert!(result.is_ok());
+        let safe = result.unwrap();
+        assert!(safe.pinned_addrs.is_none());
     }
 }

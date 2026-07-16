@@ -6,6 +6,7 @@
 //! (half-read connections being returned to the pool and corrupting subsequent
 //! requests).
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
@@ -53,7 +54,27 @@ impl HttpClient {
         self.inner.store(None);
     }
 
+    /// Build a one-shot client that forces `domain` to connect only to
+    /// `pinned_addrs` (no second DNS lookup — SSRF rebinding defense).
+    ///
+    /// Author: Grok household hardening 2026-07-16 — pairs with
+    /// [`super::ssrf::resolve_ssrf_safe`].
+    pub(crate) fn build_with_dns_pin(
+        &self,
+        domain: &str,
+        pinned_addrs: &[SocketAddr],
+    ) -> Result<reqwest::Client, WebFetchError> {
+        Self::build_inner(&self.params, Some((domain, pinned_addrs)))
+    }
+
     fn build(params: &WebFetchParams) -> Result<reqwest::Client, WebFetchError> {
+        Self::build_inner(params, None)
+    }
+
+    fn build_inner(
+        params: &WebFetchParams,
+        dns_pin: Option<(&str, &[SocketAddr])>,
+    ) -> Result<reqwest::Client, WebFetchError> {
         let mut builder = reqwest::Client::builder()
             .timeout(params.timeout_secs())
             .connect_timeout(std::time::Duration::from_secs(10))
@@ -66,6 +87,13 @@ impl HttpClient {
             .gzip(true)
             .brotli(true)
             .deflate(true);
+
+        // Pin DNS so connect cannot rebind to a blocked IP after SSRF check.
+        if let Some((domain, addrs)) = dns_pin {
+            if !addrs.is_empty() {
+                builder = builder.resolve_to_addrs(domain, addrs);
+            }
+        }
 
         // Route all traffic through the egress proxy when configured.
         if let Some(ref endpoint) = params.proxy_endpoint {
