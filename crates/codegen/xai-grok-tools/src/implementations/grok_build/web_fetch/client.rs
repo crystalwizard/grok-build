@@ -94,15 +94,24 @@ impl WebFetchClient {
             }
         }
 
-        // SSRF check.
-        ssrf::check_ssrf(&url).await?;
+        // SSRF: resolve once, fail-closed on blocked IPs, pin allowed addrs so
+        // connect cannot rebind via a second DNS lookup (TOCTOU / rebinding).
+        let ssrf_safe = ssrf::resolve_ssrf_safe(&url).await?;
 
-        // Make request and build output.
-        let http = self.http.get_or_rebuild()?;
+        // Prefer a DNS-pinned client when we resolved a hostname; reuse the
+        // pooled client for IP-literal URLs (no DNS).
+        let http = if let Some(ref addrs) = ssrf_safe.pinned_addrs {
+            Arc::new(self.http.build_with_dns_pin(&ssrf_safe.host, addrs)?)
+        } else {
+            self.http.get_or_rebuild()?
+        };
         let result = match fetch_url(&http, &url, self.params.max_content_length()).await {
             Ok(result) => result,
             Err(e @ WebFetchError::HttpRequest(_)) => {
-                self.http.invalidate();
+                // Only invalidate the shared pool (not one-shot pinned clients).
+                if ssrf_safe.pinned_addrs.is_none() {
+                    self.http.invalidate();
+                }
                 return Err(e);
             }
             Err(e) => return Err(e),
